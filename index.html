@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPT-Live Voice Canvas</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#080810;color:#c8cad0;font-family:'SF Mono','Fira Code',monospace;overflow:hidden;display:flex;flex-direction:column;height:100vh}
+#hud{position:relative;z-index:10;padding:8px 16px;display:flex;justify-content:space-between;align-items:center;background:linear-gradient(180deg,rgba(8,8,16,0.95),rgba(8,8,16,0.7));border-bottom:1px solid #1a1a2e}
+#hud h1{font-size:14px;letter-spacing:2px;color:#00f0ff;text-shadow:0 0 10px #00f0ff44}
+#state-badge{font-size:11px;padding:4px 12px;border-radius:12px;font-weight:700;letter-spacing:1px;animation:pulse 2s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.7}}
+#modes{display:flex;gap:4px}
+.mbtn{background:#0e0e1a;border:1px solid #1a1a2e;color:#556;padding:6px 10px;font-size:10px;cursor:pointer;border-radius:4px;font-family:inherit;transition:all .2s}
+.mbtn:hover{border-color:#00f0ff44}
+.mbtn.active{background:#00f0ff18;border-color:#00f0ff;color:#00f0ff;box-shadow:0 0 8px #00f0ff33}
+#canvas-wrap{flex:1;position:relative}
+canvas{display:block;width:100%;height:100%}
+#controls{position:absolute;bottom:12px;left:50%;transform:translateX(-50%);display:flex;gap:8px;z-index:10;flex-wrap:wrap;justify-content:center}
+.cbtn{background:#0e0e1aee;border:1px solid #1a1a2e;color:#889;padding:8px 14px;font-size:11px;cursor:pointer;border-radius:6px;font-family:inherit;backdrop-filter:blur(8px);transition:all .2s}
+.cbtn:hover{border-color:#00f0ff66;color:#00f0ff}
+.cbtn.active{background:#00f0ff22;border-color:#00f0ff;color:#00f0ff}
+#log{position:absolute;top:48px;right:12px;width:220px;max-height:160px;overflow-y:auto;font-size:9px;z-index:10;pointer-events:none}
+.log-e{padding:3px 8px;margin-bottom:2px;border-radius:3px;animation:fadeSlide .3s}
+@keyframes fadeSlide{from{opacity:0;transform:translateY(-5px)}to{opacity:1;transform:none}}
+.log-listen{background:#00f0ff11;border-left:2px solid #00f0ff;color:#00f0ff}
+.log-process{background:#a855f711;border-left:2px solid #a855f7;color:#a855f7}
+.log-speak{background:#22c55e11;border-left:2px solid #22c55e;color:#22c55e}
+.log-think{background:#f59e0b11;border-left:2px solid #f59e0b;color:#f59e0b}
+#latency{position:absolute;top:48px;left:12px;font-size:10px;z-index:10;background:#0e0e1acc;backdrop-filter:blur(8px);border-radius:6px;padding:8px;border:1px solid #1a1a2e}
+.lr{display:flex;justify-content:space-between;gap:16px;padding:2px 0}
+.ll{color:#556}.lv{color:#00f0ff;font-weight:700}
+</style>
+</head>
+<body>
+<div id="hud">
+<h1>GPT-LIVE VOICE CANVAS</h1>
+<span id="state-badge">IDLE</span>
+<div id="modes">
+<button class="mbtn active" onclick="setMode(0)">WAVEFORM</button>
+<button class="mbtn" onclick="setMode(1)">PIPELINE</button>
+<button class="mbtn" onclick="setMode(2)">CONVERSATION</button>
+<button class="mbtn" onclick="setMode(3)">STATE MACHINE</button>
+</div>
+</div>
+<div id="canvas-wrap"><canvas id="c"></canvas></div>
+<div id="latency"><div style="color:#00f0ff;font-size:10px;margin-bottom:4px;letter-spacing:1px">LATENCY BREAKDOWN</div><div class="lr"><span class="ll">ASR</span><span class="lv" id="lat-asr">0ms</span></div><div class="lr"><span class="ll">LLM</span><span class="lv" id="lat-llm">0ms</span></div><div class="lr"><span class="ll">TTS</span><span class="lv" id="lat-tts">0ms</span></div><div class="lr" style="border-top:1px solid #1a1a2e;margin-top:4px;padding-top:4px"><span class="ll" style="color:#aaa">TOTAL</span><span class="lv" id="lat-total" style="color:#f59e0b">0ms</span></div></div>
+<div id="log"></div>
+<div id="controls">
+<button class="cbtn" id="btn-listen" onclick="doListen()">🎤 LISTEN</button>
+<button class="cbtn" id="btn-speak" onclick="doSpeak()">🔊 SPEAK</button>
+<button class="cbtn" id="btn-clear" onclick="clearLog()">CLEAR</button>
+</div>
+<script>
+// === SEEDED PRNG ===
+function sr(s){let h=0;for(let i=0;i<s.length;i++){h=((h<<5)-h)+s.charCodeAt(i);h|=0}return()=>{h=(h*16807)%2147483647;return(h-1)/2147483646}}
+
+// === STATE ===
+const R=sr('gpt-live-voice-canvas-150');
+let MODE=0,curState='IDLE',t=0,stateTimer=0,convoIdx=0,sparkles=[],flowParts=[],waveOffset=0;
+let audioCtx=null;
+const states=['LISTEN','PROCESS','SPEAK','THINK'];
+const stateColors={LISTEN:'#00f0ff',PROCESS:'#a855f7',SPEAK:'#22c55e',THINK:'#f59e0b'};
+const convoSamples=[
+{u:'How fast is GPT-Live really?',a:'Streaming at under 200ms total latency across ASR, LLM, and TTS.'},
+{u:'Can it handle multiple languages?',a:'Yes — multilingual ASR with on-the-fly language detection.'},
+{u:'What about emotion in voice?',a:'Emotional prosody modeling gives natural expressiveness.'},
+{u:'Does it interrupt smoothly?',a:'Bit-precise interrupt detection for natural turn-taking.'},
+{u:'How does streaming help?',a:'Token-level streaming cuts perceived latency dramatically.'},
+{u:'What about privacy?',a:'On-device ASR optional; end-to-end encrypted streaming.'},
+{u:'Can it run offline?',a:'Small models fit on-device with quantized inference.'},
+{u:'How smart is the interrupt?',a:'LLM-level interrupt prediction avoids cutting words.'}
+];
+const latData={asr:0,llm:0,tts:0};
+
+// === CANVAS SETUP ===
+const canvas=document.getElementById('c');
+const ctx=canvas.getContext('2d');
+let W,H,dpr;
+function resize(){
+dpr=window.devicePixelRatio||1;
+W=canvas.clientWidth;H=canvas.clientHeight;
+canvas.width=W*dpr;canvas.height=H*dpr;
+ctx.setTransform(dpr,0,0,dpr,0,0);
+}
+resize();window.addEventListener('resize',resize);
+
+// === PARTICLES ===
+function addSparkle(x,y,col,n){
+for(let i=0;i<n;i++){
+const a=Math.random()*Math.PI*2,s=50+R()*150;
+sparkles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:0.6+R()*0.4,maxLife:1,color:col,r:1+R()*2})
+}}
+function addFlow(x,y,col){
+flowParts.push({x,y,vx:0.5+R()*1.5,vy:0.3+R()*0.8,life:2+R()*2,color:col,trail:[]})
+}
+
+// === LOGGING ===
+function log(text,cls){
+const el=document.getElementById('log');
+const d=document.createElement('div');
+d.className='log-'+cls;
+const ts=new Date().toLocaleTimeString('en-US',{hour12:false});
+d.textContent='['+ts+'] '+text;
+el.prepend(d);
+while(el.children.length>50)el.removeChild(el.lastChild);
+}
+function clearLog(){document.getElementById('log').innerHTML=''}
+
+// === MODE SWITCH ===
+function setMode(m){
+MODE=m;
+document.querySelectorAll('.mbtn').forEach((b,i)=>{b.classList.toggle('active',i===m)});
+log('Switched to '+states[MODE]?'WAVEFORM PIPELINE CONVERSATION STATE MACHINE'.split(' ')[m]+' mode','process');
+}
+document.querySelectorAll('.mbtn')[0].classList.add('active');
+
+// === ACTIONS ===
+function doListen(){
+curState='LISTEN';stateTimer=0;waveOffset=0;
+updateBadge();log('🎤 Listening...','listen');
+updateLatency();
+}
+function doSpeak(){
+curState='SPEAK';stateTimer=0;
+updateBadge();log('🔊 Speaking...','speak');
+if(!audioCtx){
+try{audioCtx=new(window.AudioContext||window.webkitAudioContext)()}catch(e){}
+}
+if(audioCtx){
+const o=audioCtx.createOscillator();const g=audioCtx.createGain();
+o.type='sine';o.frequency.value=440;g.gain.value=0.08;
+o.connect(g);g.connect(audioCtx.destination);o.start();o.stop(audioCtx.currentTime+0.15);
+}
+}
+function updateBadge(){
+const b=document.getElementById('state-badge');
+b.textContent=curState;b.style.background=stateColors[curState]+'22';
+b.style.color=stateColors[curState];b.style.border='1px solid '+stateColors[curState]+'66';
+}
+function updateLatency(){
+latData.asr=Math.round(25+R()*35);
+latData.llm=Math.round(60+R()*80);
+latData.tts=Math.round(40+R()*30);
+document.getElementById('lat-asr').textContent=latData.asr+'ms';
+document.getElementById('lat-llm').textContent=latData.llm+'ms';
+document.getElementById('lat-tts').textContent=latData.tts+'ms';
+const tot=latData.asr+latData.llm+latData.tts;
+document.getElementById('lat-total').textContent=tot+'ms';
+}
+
+// === WAVEFORM MODE ===
+function drawWaveform(){
+const cy=H*0.35;
+const freq=curState==='LISTEN'?8:curState==='SPEAK'?12:4;
+const amp=curState==='LISTEN'?40:curState==='SPEAK'?55:15;
+// Draw multiple overlapping waves
+for(let w=0;w<3;w++){
+ctx.beginPath();
+ctx.strokeStyle=w===0?stateColors[curState]:stateColors[curState]+'44';
+ctx.lineWidth=w===0?2:1;
+for(let x=0;x<W;x+=2){
+const n=x/W;
+const v=Math.sin(n*Math.PI*freq+t*2+waveOffset)*Math.cos(n*Math.PI*2)*amp*
+(0.8+0.2*Math.sin(n*10+t));
+const y=cy+v+(w-1)*15;
+x===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
+}
+ctx.shadowColor=stateColors[curState];ctx.shadowBlur=w===0?8:4;
+ctx.stroke();ctx.shadowBlur=0;
+}
+// Particle rain for listen mode
+if(curState==='LISTEN'){
+for(let i=0;i<3;i++){
+const px=R()*W,py=R()*H*0.3;
+addFlow(px,py,stateColors.LISTEN);
+}
+}
+}
+
+// === PIPELINE MODE ===
+function drawPipeline(){
+const stages=[
+{label:'MIC',sub:'ASR',col:'#00f0ff',x:W*0.15},
+{label:'TRANScribe',sub:'ASR',col:'#00f0ff',x:W*0.35},
+{label:'LLM REASON',sub:'700ms',col:'#a855f7',x:W*0.55},
+{label:'STREAM',sub:'tokens',col:'#f59e0b',x:W*0.75},
+{label:'SYNTH',sub:'TTS',col:'#22c55e',x:W*0.95}
+];
+const py=H*0.4,r=28;
+stages.forEach((s,i)=>{
+const active=stages.findIndex(x=>x.col===stateColors[curState])===i||
+(curState==='LISTEN'&&i<2)||(curState==='PROCESS'&&i===2)||(curState==='SPEAK'&&i>=3);
+// Connection line
+if(i>0){
+ctx.beginPath();ctx.setLineDash([4,4]);
+ctx.strokeStyle='#1a1a2e';ctx.lineWidth=1;
+ctx.moveTo(stages[i-1].x+r+10,py);ctx.lineTo(s.x-r-10,py);ctx.stroke();
+ctx.setLineDash([]);
+// Flow particles on connection
+if(active){
+for(let j=0;j<3;j++){
+const pt=((t*0.5+j*0.33)%(1)) ;
+const px=stages[i-1].x+r+10+(s.x-r-10-(stages[i-1].x+r+10))*pt;
+ctx.beginPath();ctx.arc(px,py,2,0,Math.PI*2);
+ctx.fillStyle=s.col;ctx.fill();
+}}
+}
+// Stage node
+const grd=ctx.createRadialGradient(s.x,py,0,s.x,py,r+10);
+grd.addColorStop(0,active?s.col+'33':'#1a1a2e');
+grd.addColorStop(1,'transparent');
+ctx.beginPath();ctx.arc(s.x,py,r+10,0,Math.PI*2);ctx.fillStyle=grd;ctx.fill();
+ctx.beginPath();ctx.arc(s.x,py,r,0,Math.PI*2);
+ctx.strokeStyle=active?s.col:'#2a2a3e';ctx.lineWidth=active?2:1;
+if(active){ctx.shadowColor=s.col;ctx.shadowBlur=12}
+ctx.stroke();ctx.shadowBlur=0;
+// Icon circle fill
+ctx.beginPath();ctx.arc(s.x,py,r,0,Math.PI*2);
+ctx.fillStyle=active?s.col+'11':'#0e0e1a';ctx.fill();
+// Label
+ctx.fillStyle=active?'#fff':'#556';ctx.font='bold 9px monospace';ctx.textAlign='center';
+ctx.fillText(s.label,s.x,py-8);
+ctx.font='8px monospace';ctx.fillStyle='#334';
+ctx.fillText(s.sub,s.x,py+8);
+if(active){addSparkle(s.x+(R()-0.5)*10,py+(R()-0.5)*10,s.col,1)}
+});
+// Pipeline progress bar at bottom
+const barY=H*0.72,barH=6,barW=W*0.8,barX=(W-barW)/2;
+ctx.fillStyle='#0e0e1a';ctx.fillRect(barX,barY,barW,barH);
+const prog=curState==='LISTEN'?0.4:curState==='PROCESS'?0.6:curState==='SPEAK'?0.9:0;
+const grd2=ctx.createLinearGradient(barX,0,barX+barW*prog,0);
+grd2.addColorStop(0,'#00f0ff');grd2.addColorStop(0.5,'#a855f7');grd2.addColorStop(1,'#22c55e');
+ctx.fillStyle=grd2;ctx.fillRect(barX,barY,barW*prog,barH);
+}
+
+// === CONVERSATION MODE ===
+function drawConversation(){
+const n=convoSamples.length;
+const startY=H*0.15;
+const lineH=Math.min(60,(H*0.65)/n);
+const scrollOffset=(t*0.0003)%(lineH+10);
+convoSamples.forEach((c,i)=>{
+const y=startY+i*(lineH+10)-scrollOffset;
+if(y<-40||y>H+40)return;
+// User message (left)
+const ux=W*0.08,aw=W*0.38;
+const ux2=ux+aw;
+ctx.fillStyle='#0e0e1aee';ctx.strokeStyle='#00f0ff44';ctx.lineWidth=1;
+roundRect(ctx,ux,y,aw,lineH-10,8);
+ctx.fill();ctx.stroke();
+ctx.fillStyle='#00f0ff';ctx.font='bold 8px monospace';ctx.textAlign='left';
+ctx.fillText('YOU',ux+8,y+14);
+ctx.fillStyle='#aab';ctx.font='8px monospace';
+const words=c.u.split(' ');
+let line='';for(let wi=0;wi<words.length&&line.length<45;wi++){line+=words[wi]+' '}
+ctx.fillText(line.trim(),ux+8,y+28);
+// AI message (right)
+const ax=W*0.52,aw2=W*0.4;
+ctx.fillStyle='#0e0e1aee';ctx.strokeStyle='#22c55e44';ctx.lineWidth=1;
+roundRect(ctx,ax,y,aw2,lineH-10,8);
+ctx.fill();ctx.stroke();
+ctx.fillStyle='#22c55e';ctx.font='bold 8px monospace';ctx.textAlign='left';
+ctx.fillText('GPT-LIVE',ax+8,y+14);
+ctx.fillStyle='#aab';ctx.font='8px monospace';
+const words2=c.a.split(' ');
+let line2='';for(let wi=0;wi<words2.length&&line2.length<55;wi++){line2+=words2[wi]+' '}
+ctx.fillText(line2.trim(),ax+8,y+28);
+// Arrow between
+ctx.beginPath();ctx.strokeStyle='#2a2a3e44';ctx.lineWidth=1;
+ctx.setLineDash([3,3]);
+ctx.moveTo(W*0.5,y+lineH/2-5);ctx.lineTo(W*0.5,y+lineH/2+5);ctx.stroke();
+ctx.setLineDash([]);
+});
+// Center dividing line
+ctx.beginPath();ctx.strokeStyle='#1a1a2e';ctx.lineWidth=1;
+ctx.setLineDash([6,6]);
+ctx.moveTo(W*0.5,H*0.1);ctx.lineTo(W*0.5,H*0.85);ctx.stroke();
+ctx.setLineDash([]);
+// Labels
+ctx.fillStyle='#334';ctx.font='9px monospace';ctx.textAlign='center';
+ctx.fillText('← USER',W*0.25,H*0.88);
+ctx.fillText('AI →',W*0.75,H*0.88);
+}
+function roundRect(c,x,y,w,h,r){
+c.beginPath();c.moveTo(x+r,y);c.lineTo(x+w-r,y);c.quadraticCurveTo(x+w,y,x+w,y+r);
+c.lineTo(x+w,y+h-r);c.quadraticCurveTo(x+w,y+h,x+w-r,y+h);c.lineTo(x+r,y+h);
+c.quadraticCurveTo(x,y+h,x,y+h-r);c.lineTo(x,y+r);c.quadraticCurveTo(x,y,x+r,y);c.closePath();
+}
+
+// === STATE MACHINE MODE ===
+function drawStateMachine(){
+const cx=W/2,cy=H/2-20;
+const smStates=['LISTEN','PROCESS','SPEAK','THINK'];
+const smCol={LISTEN:'#00f0ff',PROCESS:'#a855f7',SPEAK:'#22c55e',THINK:'#f59e0b'};
+const radius=Math.min(W,H)*0.22;
+// Draw state circles in circular layout
+smStates.forEach((s,i)=>{
+const angle=(i/smStates.length)*Math.PI*2-Math.PI/2;
+const sx=cx+Math.cos(angle)*radius;
+const sy=cy+Math.sin(angle)*radius;
+const active=s===curState;
+// Draw to next state arc
+const nextAngle=((i+1)/smStates.length)*Math.PI*2-Math.PI/2;
+ctx.beginPath();
+ctx.arc(cx,cy,radius,nextAngle-angle,0,false);
+ctx.strokeStyle=active?smCol[s]+'88':'#1a1a2e';ctx.lineWidth=active?3:1;
+if(active){ctx.shadowColor=smCol[s];ctx.shadowBlur=10}
+ctx.stroke();ctx.shadowBlur=0;
+// Arrow head
+const ax=cx+Math.cos(nextAngle)*radius;
+const ay=cy+Math.sin(nextAngle)*radius;
+ctx.beginPath();ctx.arc(ax,ay,3,0,Math.PI*2);
+ctx.fillStyle=smCol[s];ctx.fill();
+// State circle
+const grd=ctx.createRadialGradient(sx,sy,0,sx,sy,28);
+grd.addColorStop(0,active?smCol[s]+'44':'#1a1a2e');
+grd.addColorStop(1,active?smCol[s]+'11':'transparent');
+ctx.beginPath();ctx.arc(sx,sy,28,0,Math.PI*2);
+ctx.fillStyle=grd;ctx.fill();
+ctx.beginPath();ctx.arc(sx,sy,24,0,Math.PI*2);
+ctx.strokeStyle=active?smCol[s]:'#2a2a3e';ctx.lineWidth=active?2:1;
+ctx.stroke();
+// State name
+ctx.fillStyle=active?'#fff':'#556';ctx.font='bold 10px monospace';ctx.textAlign='center';
+ctx.fillText(s,sx,sy-4);
+if(active){
+ctx.fillStyle='#889';ctx.font='8px monospace';
+const desc={LISTEN:'Voice capture active',PROCESS:'LLM inference streaming',SPEAK:'TTS synthesis output',THINK:'Interrupt detection'}[s];
+ctx.fillText(desc,sx,sy+10);
+addSparkle(sx+(R()-0.5)*20,sy+(R()-0.5)*20,smCol[s],2);
+}else{
+ctx.fillStyle='#334';ctx.font='8px monospace';
+const desc={LISTEN:'Idle',PROCESS:'Waiting',SPEAK:'Idle',THINK:'Idle'}[s];
+ctx.fillText(desc,sx,sy+10);
+}
+});
+// Center text
+ctx.fillStyle='#00f0ff';ctx.font='bold 12px monospace';ctx.textAlign='center';
+ctx.textBaseline='middle';
+ctx.fillText('LIVE LOOP',cx,cy-6);
+ctx.fillStyle='#556';ctx.font='9px monospace';
+ctx.fillText('4-state interaction',cx,cy+10);
+ctx.textBaseline='alphabetic';
+// Transition arrows showing flow direction
+ctx.fillStyle='#334';ctx.font='8px monospace';ctx.textAlign='center';
+const transText=['→','→','→','→'];
+const transLabels=['interrupt','complete','done','respond'];
+smStates.forEach((s,i)=>{
+const a=((i+0.5)/smStates.length)*Math.PI*2-Math.PI/2;
+const tx=cx+Math.cos(a)*(radius+35);
+const ty=cy+Math.sin(a)*(radius+35);
+ctx.fillText(transLabels[i],tx,ty);
+});
+}
+
+// === PARTICLE RENDER ===
+function renderParticles(dt){
+for(let i=sparkles.length-1;i>=0;i--){
+const p=sparkles[i];
+p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=200*dt;p.life-=dt;
+if(p.life<=0){sparkles.splice(i,1);continue}
+const a=p.life/p.maxLife;
+ctx.globalAlpha=a;ctx.fillStyle=p.color;
+ctx.beginPath();ctx.arc(p.x,p.y,p.r*a,0,Math.PI*2);ctx.fill();
+ctx.globalAlpha=1;
+}
+for(let i=flowParts.length-1;i>=0;i--){
+const p=flowParts[i];
+p.x+=p.vx*60*dt;p.y+=p.vy*60*dt;p.life-=dt;
+if(p.life<=0){flowParts.splice(i,1);continue}
+ctx.globalAlpha=Math.min(1,p.life);ctx.fillStyle=p.color;
+ctx.beginPath();ctx.arc(p.x,p.y,1.5,0,Math.PI*2);ctx.fill();
+ctx.globalAlpha=1;
+}
+}
+
+// === GRID BACKGROUND ===
+function drawGrid(){
+ctx.strokeStyle='#0e0e16';ctx.lineWidth=0.5;
+const gs=40;
+for(let x=0;x<W;x+=gs){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke()}
+for(let y=0;y<H;y+=gs){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke()}
+}
+
+// === MAIN LOOP ===
+let lastT=0;
+function frame(now){
+const dt=Math.min(0.05,(now-lastT)/1000);lastT=now;t=now/1000;stateTimer+=dt;
+// Auto state cycling
+if(stateTimer>3){
+stateTimer=0;
+const si=states.indexOf(curState);
+curState=states[(si+1)%states.length];
+updateBadge();
+log('State → '+curState,curState.toLowerCase());
+updateBadge();
+}
+// Clear
+ctx.fillStyle='#080810';ctx.fillRect(0,0,W,H);
+drawGrid();
+// Draw current mode
+if(MODE===0)drawWaveform();
+else if(MODE===1)drawPipeline();
+else if(MODE===2)drawConversation();
+else drawStateMachine();
+renderParticles(dt);
+requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// === TOUCH ===
+let touchStartX=0;
+document.addEventListener('touchstart',e=>{touchStartX=e.touches[0].clientX});
+document.addEventListener('touchend',e=>{
+const dx=e.changedTouches[0].clientX-touchStartX;
+if(Math.abs(dx)>50){
+setMode((MODE+(dx>0?1:3))%4);
+}
+});
+
+// === INIT ===
+log('GPT-Live Voice Canvas initialized','process');
+updateBadge();
+updateLatency();
+</script>
+</body>
+</html>
